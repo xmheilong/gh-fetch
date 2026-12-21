@@ -1,0 +1,226 @@
+name: docker-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "comma-separated image refs"
+        required: false
+        default: "hello-world:latest,alpine:3.20"
+        type: string
+      timeout_sec:
+        description: "per-image timeout in seconds"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Environment
+        run: |
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          uname -a
+          docker version
+          docker info --format 'driver={{.Driver}} cgroup={{.CgroupDriver}} server={{.ServerVersion}} images={{.Images}}'
+          nproc
+          free -m | head -2
+          df -h / | tail -1
+
+      - name: Pull and save images
+        env:
+          PROBE_IMAGES: ${{ inputs.images }}
+          PROBE_TIMEOUT: ${{ inputs.timeout_sec }}
+        run: |
+          mkdir -p probe-out
+          python3 - <<'PYS'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          OUT = Path("probe-out")
+          OUT.mkdir(parents=True, exist_ok=True)
+          raw_images = os.environ.get("PROBE_IMAGES", "hello-world:latest,alpine:3.20")
+          timeout = max(10, int(os.environ.get("PROBE_TIMEOUT") or "300"))
+          REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$")
+
+
+          def run(cmd, limit=timeout):
+              started = time.perf_counter()
+              try:
+                  proc = subprocess.run(cmd, capture_output=True, text=True, timeout=limit)
+                  return {
+                      "rc": proc.returncode,
+                      "seconds": round(time.perf_counter() - started, 2),
+                      "stdout": proc.stdout[-1500:],
+                      "stderr": proc.stderr[-1500:],
+                  }
+              except subprocess.TimeoutExpired:
+                  return {
+                      "rc": None,
+                      "seconds": round(time.perf_counter() - started, 2),
+                      "stdout": "",
+                      "stderr": "timeout after %ss" % limit,
+                  }
+              except OSError as exc:
+                  return {
+                      "rc": None,
+                      "seconds": round(time.perf_counter() - started, 2),
+                      "stdout": "",
+                      "stderr": "%s: %s" % (type(exc).__name__, exc),
+                  }
+
+
+          def free_bytes():
+              st = os.statvfs("/")
+              return st.f_bavail * st.f_frsize
+
+
+          def rate_limit_probe(repo="library/alpine", tag="3.20"):
+              out = {}
+              try:
+                  token_url = (
+                      "https://auth.docker.io/token?service=registry.docker.io"
+                      "&scope=repository:%s:pull" % repo
+                  )
+                  with urllib.request.urlopen(token_url, timeout=20) as resp:
+                      token = json.loads(resp.read().decode("utf-8"))["token"]
+                  req = urllib.request.Request(
+                      "https://registry-1.docker.io/v2/%s/manifests/%s" % (repo, tag),
+                      headers={
+                          "Authorization": "Bearer " + token,
+                          "Accept": (
+                              "application/vnd.oci.image.index.v1+json,"
+                              "application/vnd.docker.distribution.manifest.list.v2+json,"
+                              "application/vnd.docker.distribution.manifest.v2+json"
+                          ),
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      out["status"] = resp.status
+                      for key, value in resp.headers.items():
+                          low = key.lower()
+                          if low.startswith("ratelimit") or low == "docker-ratelimit-source":
+                              out[low] = value
+              except Exception as exc:  # noqa: BLE001
+                  out["error"] = "%s: %s" % (type(exc).__name__, exc)
+              return out
+
+
+          version = run(["docker", "version", "--format", "{{json .}}"], limit=30)
+          result = {
+              "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "runner": {
+                  "runId": os.environ.get("GITHUB_RUN_ID"),
+                  "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+                  "imageOS": os.environ.get("ImageOS"),
+                  "imageVersion": os.environ.get("ImageVersion"),
+                  "docker": version["stdout"].strip(),
+                  "freeBytesBefore": free_bytes(),
+              },
+              "rateLimit": rate_limit_probe(),
+              "results": [],
+              "summary": {},
+          }
+
+          images = []
+          for item in raw_images.split(","):
+              item = item.strip()
+              if item and item not in images:
+                  images.append(item)
+
+          for image in images:
+              started = time.perf_counter()
+              entry = {"image": image, "ok": False, "error": None}
+              if not REF_RE.match(image) or image.startswith("-") or ".." in image:
+                  entry["error"] = "invalid image ref"
+                  result["results"].append(entry)
+                  print("x %s: invalid image ref" % image)
+                  continue
+              pull = run(["docker", "pull", image])
+              entry["pullRc"] = pull["rc"]
+              entry["pullSeconds"] = pull["seconds"]
+              entry["pullOutput"] = (pull["stdout"] + "\n" + pull["stderr"]).strip()[-800:]
+              if pull["rc"] != 0:
+                  entry["error"] = "docker pull failed"
+                  entry["elapsedSeconds"] = round(time.perf_counter() - started, 2)
+                  result["results"].append(entry)
+                  print("x %s: pull failed rc=%s" % (image, pull["rc"]))
+                  continue
+              inspect = run(["docker", "image", "inspect", image], limit=30)
+              if inspect["rc"] == 0:
+                  try:
+                      info = json.loads(inspect["stdout"])[0]
+                      entry["imageId"] = info.get("Id")
+                      entry["uncompressedBytes"] = info.get("Size")
+                      entry["repoDigests"] = info.get("RepoDigests")
+                      entry["created"] = info.get("Created")
+                  except (ValueError, IndexError, KeyError) as exc:
+                      entry["inspectError"] = "%s: %s" % (type(exc).__name__, exc)
+              safe = re.sub(r"[^A-Za-z0-9._-]+", "_", image)
+              tar_path = OUT / (safe + ".tar")
+              save = run(["docker", "save", image, "-o", str(tar_path)])
+              entry["saveRc"] = save["rc"]
+              entry["saveSeconds"] = save["seconds"]
+              if save["rc"] == 0 and tar_path.exists():
+                  digest = hashlib.sha256()
+                  size = 0
+                  with open(tar_path, "rb") as handle:
+                      while True:
+                          chunk = handle.read(1 << 20)
+                          if not chunk:
+                              break
+                          digest.update(chunk)
+                          size += len(chunk)
+                  entry["tarPath"] = str(tar_path)
+                  entry["tarBytes"] = size
+                  entry["tarSha256"] = digest.hexdigest()
+                  entry["ok"] = True
+              else:
+                  entry["error"] = "docker save failed: " + (save["stderr"].strip()[-300:])
+              entry["elapsedSeconds"] = round(time.perf_counter() - started, 2)
+              result["results"].append(entry)
+              print(
+                  "%s %s: pull=%ss save=%ss tarBytes=%s"
+                  % (
+                      "ok" if entry["ok"] else "x",
+                      image,
+                      entry.get("pullSeconds"),
+                      entry.get("saveSeconds"),
+                      entry.get("tarBytes"),
+                  )
+              )
+
+          result["runner"]["freeBytesAfter"] = free_bytes()
+          ok_count = sum(1 for item in result["results"] if item.get("ok"))
+          result["summary"] = {
+              "attempted": len(result["results"]),
+              "ok": ok_count,
+              "failed": len(result["results"]) - ok_count,
+              "tarBytesTotal": sum(int(item.get("tarBytes") or 0) for item in result["results"]),
+          }
+          result_path = OUT / "docker-probe-result.json"
+          tmp_path = result_path.with_suffix(".json.tmp")
+          tmp_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          os.replace(tmp_path, result_path)
+          print(json.dumps(result["rateLimit"], ensure_ascii=False))
+          PYS
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-probe-result
+          path: probe-out/
+          retention-days: 3
+          if-no-files-found: error
