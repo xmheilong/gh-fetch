@@ -1,0 +1,68 @@
+name: docker-stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Docker Hub 镜像名（如 nginx:latest / pytorch/pytorch:2.5.1）"
+        required: true
+        type: string
+      topic:
+        description: "ntfy.sh 随机 topic（由本机生成，用于发布一次性流式地址与校验回执）"
+        required: true
+        type: string
+      token:
+        description: "一次性路径 token（由本机生成，流式 URL 形如 https://xxx.trycloudflare.com/<token>/image.tar）"
+        required: true
+        type: string
+      hold_sec:
+        description: "等待本机读取的最长秒数（1~3600）"
+        required: false
+        default: "900"
+        type: string
+      max_bytes:
+        description: "镜像 tar 体积上限（字节，默认 4GiB），超限中止并回报失败"
+        required: false
+        default: "4294967296"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Local unit tests
+        run: python3 -m unittest -v test_docker_stream.py
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+
+      - name: Stream Docker image
+        env:
+          GH_DOCKER_IMAGE: ${{ inputs.image }}
+          GH_DOCKER_TOPIC: ${{ inputs.topic }}
+          GH_DOCKER_TOKEN: ${{ inputs.token }}
+          GH_DOCKER_HOLD_SEC: ${{ inputs.hold_sec }}
+          GH_DOCKER_MAX_BYTES: ${{ inputs.max_bytes }}
+        run: |
+          python3 docker_stream_server.py \
+            --image "$GH_DOCKER_IMAGE" \
+            --topic "$GH_DOCKER_TOPIC" \
+            --token "$GH_DOCKER_TOKEN" \
+            --hold-sec "$GH_DOCKER_HOLD_SEC" \
+            --max-bytes "$GH_DOCKER_MAX_BYTES" \
+            --cloudflared-bin /tmp/cloudflared

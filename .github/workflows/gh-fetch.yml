@@ -10,12 +10,25 @@ on:
       timeout_sec:
         description: "Per-job timeout in seconds"
         required: false
-        default: "300"
+        default: "1800"
         type: string
       max_bytes:
         description: "Per-job max size in bytes"
         required: false
-        default: "209715200"
+        default: "4294967296"
+        type: string
+      topic:
+        description: "ntfy.sh 随机 topic（本机生成，用于发布 ready/done/error）"
+        required: true
+        type: string
+      token:
+        description: "一次性路径 token（流式 URL 形如 https://xxx.trycloudflare.com/<token>/archive.tar）"
+        required: true
+        type: string
+      hold_sec:
+        description: "等待本机读取的最长秒数（1~3600）"
+        required: false
+        default: "900"
         type: string
 
 permissions:
@@ -24,7 +37,7 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,25 +48,29 @@ jobs:
           python-version: "3.12"
 
       - name: Local unit tests
-        run: python3 -m unittest -v test_fetch_jobs.py
+        run: python3 -m unittest -v test_fetch_jobs.py test_fetch_stream.py test_docker_stream.py
 
-      - name: Fetch jobs
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+
+      - name: Fetch and stream
         env:
           GH_FETCH_JOBS: ${{ inputs.jobs_json }}
           GH_FETCH_TIMEOUT: ${{ inputs.timeout_sec }}
           GH_FETCH_MAX_BYTES: ${{ inputs.max_bytes }}
           GH_FETCH_TOKEN: ${{ github.token }}
+          GH_FETCH_STREAM_TOPIC: ${{ inputs.topic }}
+          GH_FETCH_STREAM_TOKEN: ${{ inputs.token }}
+          GH_FETCH_STREAM_HOLD: ${{ inputs.hold_sec }}
         run: |
-          python3 fetch_jobs.py \
-            --out fetch-out \
+          python3 fetch_stream_server.py \
+            --jobs-json "$GH_FETCH_JOBS" \
+            --topic "$GH_FETCH_STREAM_TOPIC" \
+            --token "$GH_FETCH_STREAM_TOKEN" \
+            --hold-sec "$GH_FETCH_STREAM_HOLD" \
             --timeout-sec "$GH_FETCH_TIMEOUT" \
-            --max-bytes "$GH_FETCH_MAX_BYTES"
-
-      - name: Upload result
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gh-fetch-result
-          path: fetch-out/
-          retention-days: 14
-          if-no-files-found: ignore
+            --max-bytes "$GH_FETCH_MAX_BYTES" \
+            --cloudflared-bin /tmp/cloudflared
