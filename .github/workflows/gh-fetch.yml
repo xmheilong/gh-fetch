@@ -1,0 +1,59 @@
+name: gh-fetch
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs_json:
+        description: "JSON array of fetch jobs (snapshot / file / release)"
+        required: true
+        type: string
+      timeout_sec:
+        description: "Per-job timeout in seconds"
+        required: false
+        default: "300"
+        type: string
+      max_bytes:
+        description: "Per-job max size in bytes"
+        required: false
+        default: "209715200"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Local unit tests
+        run: python3 -m unittest -v test_fetch_jobs.py
+
+      - name: Fetch jobs
+        env:
+          GH_FETCH_JOBS: ${{ inputs.jobs_json }}
+          GH_FETCH_TIMEOUT: ${{ inputs.timeout_sec }}
+          GH_FETCH_MAX_BYTES: ${{ inputs.max_bytes }}
+          GH_FETCH_TOKEN: ${{ github.token }}
+        run: |
+          python3 fetch_jobs.py \
+            --out fetch-out \
+            --timeout-sec "$GH_FETCH_TIMEOUT" \
+            --max-bytes "$GH_FETCH_MAX_BYTES"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gh-fetch-result
+          path: fetch-out/
+          retention-days: 14
+          if-no-files-found: ignore
